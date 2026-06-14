@@ -1,0 +1,195 @@
+rules_version = '2';
+
+// =====================================================================
+// With You — Firestore Security Rules
+// =====================================================================
+// Roles:
+//   - Patient (pregnant woman): authenticated user with a doc in /users/{uid}
+//   - Staff (Midwife / Doctor): authenticated user with a doc in /staff/{uid}
+//
+// Helpers below centralize identity checks. Rules deny by default.
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function isSignedIn()      { return request.auth != null; }
+    function uid()             { return request.auth.uid; }
+    function isOwner(userId)   { return isSignedIn() && uid() == userId; }
+
+    function isStaff() {
+      return isSignedIn() && exists(/databases/$(database)/documents/staff/$(uid()));
+    }
+    function staffRole() {
+      return get(/databases/$(database)/documents/staff/$(uid())).data.role;
+    }
+    function isMidwife() { return isStaff() && staffRole() == 'midwife'; }
+    function isDoctor()  { return isStaff() && staffRole() == 'doctor'; }
+    function isSuperAdmin() {
+      return isStaff() && get(/databases/$(database)/documents/staff/$(uid())).data.superAdmin == true;
+    }
+
+    // ===========================================================
+    // USERS — patient profiles
+    // ===========================================================
+    match /users/{userId} {
+      // Patient owns her profile; staff can read patient profiles.
+      allow read: if isOwner(userId) || isStaff();
+      allow create: if isOwner(userId);
+      allow update: if isOwner(userId) || isStaff();
+      allow delete: if isOwner(userId) || isSuperAdmin();
+
+      // FCM push tokens — only the user manages her own tokens.
+      // Server (edge function) uses the service account and bypasses these rules.
+      match /fcmTokens/{tokenId} {
+        allow read, write, delete: if isOwner(userId);
+      }
+    }
+
+    // ===========================================================
+    // PREGNANCIES — DDR + derived data
+    // ===========================================================
+    match /pregnancies/{userId} {
+      allow read:   if isOwner(userId) || isStaff();
+      allow write:  if isOwner(userId) || isStaff();
+      allow delete: if isOwner(userId) || isSuperAdmin();
+    }
+
+    // ===========================================================
+    // STAFF — midwife / doctor profiles
+    // ===========================================================
+    match /staff/{staffId} {
+      // Authenticated users can read staff (patients need to see midwife name etc.)
+      allow read:   if isSignedIn();
+      allow create: if isOwner(staffId);
+      allow update: if isOwner(staffId) || isSuperAdmin();
+      allow delete: if isSuperAdmin();
+    }
+
+    // ===========================================================
+    // APPOINTMENTS
+    // Created by staff; read by the patient + any staff.
+    // ===========================================================
+    match /appointments/{apptId} {
+      allow read:   if isStaff() || (isSignedIn() && resource.data.patientId == uid());
+      allow create: if isStaff();
+      // Patient may mark her own appointment as missed (auto-flow); staff can update fully.
+      allow update: if isStaff()
+                    || (isSignedIn() && resource.data.patientId == uid());
+      allow delete: if isStaff();
+    }
+
+    // ===========================================================
+    // NOTIFICATIONS — patient inbox
+    // Created by staff workflows (or server); read/update by recipient.
+    // ===========================================================
+    match /notifications/{notifId} {
+      allow read:   if isSignedIn() && resource.data.userId == uid();
+      allow create: if isStaff()
+                    || (isSignedIn() && request.resource.data.userId == uid());
+      // Recipient can mark as read; staff/server can update too.
+      allow update: if isStaff()
+                    || (isSignedIn() && resource.data.userId == uid());
+      allow delete: if isStaff() || (isSignedIn() && resource.data.userId == uid());
+    }
+
+    // ===========================================================
+    // DAILY CHECKINS — mood / symptoms (patient-owned)
+    // ===========================================================
+    match /dailyCheckins/{userId} {
+      allow read:  if isOwner(userId) || isStaff();
+      allow write: if isOwner(userId);
+    }
+
+    // ===========================================================
+    // CHATS — AI pregnancy chatbot history (one doc per patient)
+    // ===========================================================
+    match /chats/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+
+    // ===========================================================
+    // CONSULTATIONS / CONSULTATION RECORDS / MEDICAL RECORDS
+    // Clinical data — staff full access, patient read of own data only.
+    // ===========================================================
+    match /consultations/{docId} {
+      allow read:  if isStaff() || (isSignedIn() && resource.data.patientId == uid());
+      allow write: if isStaff();
+    }
+
+    match /consultationRecords/{docId} {
+      allow read:  if isStaff() || (isSignedIn() && resource.data.patientId == uid());
+      allow write: if isStaff();
+    }
+
+    match /medicalRecords/{docId} {
+      allow read:  if isStaff() || (isSignedIn() && resource.data.patientId == uid());
+      allow write: if isStaff();
+    }
+
+    // ===========================================================
+    // MENTAL HEALTH (legacy + canonical)
+    // ===========================================================
+    match /mental_health_tests/{docId} {
+      allow read:  if isStaff()
+                   || (isSignedIn() && resource.data.userId == uid());
+      allow create: if isStaff()
+                    || (isSignedIn() && request.resource.data.userId == uid());
+      allow update, delete: if isStaff();
+    }
+
+    match /mentalHealthAssessments/{docId} {
+      allow read:  if isStaff()
+                   || (isSignedIn() && resource.data.patientId == uid());
+      allow create: if isStaff();
+      allow update, delete: if isStaff();
+    }
+
+    // ===========================================================
+    // BIRTH PREP ASSESSMENTS — staff-driven
+    // ===========================================================
+    match /birthPrepAssessments/{docId} {
+      allow read:  if isStaff()
+                   || (isSignedIn() && resource.data.patientId == uid());
+      allow write: if isStaff();
+    }
+
+    // ===========================================================
+    // PROTOCOL — patient files, assessments, alerts
+    // ===========================================================
+    match /protocolPatientFiles/{fileId} {
+      allow read:  if isStaff()
+                   || (isSignedIn() && resource.data.linkedPatientId == uid());
+      allow write: if isStaff();
+    }
+
+    match /protocolAssessments/{assessId} {
+      allow read:  if isStaff()
+                   || (isSignedIn() && resource.data.patientId == uid())
+                   || (isSignedIn() && resource.data.linkedPatientId == uid());
+      allow write: if isStaff();
+    }
+
+    match /protocolAlerts/{alertId} {
+      // Alerts are clinical signals — staff only.
+      allow read, write: if isStaff();
+    }
+
+    // ===========================================================
+    // SHARED REFERENCE DATA — wilayas / sectors
+    // Public read for any signed-in user; only super admin writes.
+    // ===========================================================
+    match /wilayaSectors/{docId} {
+      allow read:  if isSignedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    // ===========================================================
+    // DEFAULT DENY — anything not matched above
+    // ===========================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
